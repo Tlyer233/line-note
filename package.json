@@ -1,0 +1,111 @@
+{
+  "name": "line-note",
+  "displayName": "Line Note",
+  "publisher": "local",
+  "description": "Compact Markdown notes on lines and ranges, stored alongside your workspace.",
+  "repository": {"type":"git","url":"https://github.com/Tlyer233/line-note.git"},
+  "version": "0.4.0",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.141.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "extensionKind": [
+    "ui"
+  ],
+  "enabledApiProposals": [
+    "activeComment",
+    "commentReveal",
+    "editorInsets"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "configuration": {
+      "title": "Line Note",
+      "properties": {
+        "lineNote.enableComments": {
+          "type": "boolean",
+          "default": true,
+          "description": "在工作区文件行号旁显示笔记栏。关闭后保留所有笔记。"
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "lineNote.toggle",
+        "title": "Line Note: 写笔记 / 展开或收起"
+      },
+      {
+        "command": "lineNote.relocate",
+        "title": "Line Note: 将未定位的笔记移到此行"
+      },
+      {
+        "command": "lineNote.retry",
+        "title": "Line Note: 重试保存未同步的笔记"
+      }
+    ],
+    "menus": {
+      "editor/lineNumber/context": [
+        {
+          "command": "lineNote.toggle",
+          "when": "config.lineNote.enableComments && !isInDiffEditor",
+          "group": "navigation@5"
+        },
+        {
+          "command": "lineNote.relocate",
+          "when": "config.lineNote.enableComments && lineNote.hasDetached",
+          "group": "navigation@6"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "lineNote.toggle",
+        "key": "ctrl+alt+n",
+        "mac": "cmd+alt+n",
+        "when": "editorTextFocus && config.lineNote.enableComments && !isInDiffEditor && (resourceScheme == file || resourceScheme == vscode-remote)"
+      }
+    ]
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "tsc --noEmit",
+    "test": "npm run build && node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --experimental-strip-types --test tests/*.test.ts",
+    "package": "npm run check && npm run build && vsce package --no-dependencies --allow-missing-repository --skip-license --out line-note.vsix"
+  },
+  "devDependencies": {
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-cpp": "^6.0.3",
+    "@codemirror/lang-javascript": "^6.2.5",
+    "@codemirror/lang-json": "^6.0.2",
+    "@codemirror/lang-markdown": "^6.5.3",
+    "@codemirror/lang-python": "^6.2.1",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.3",
+    "@lezer/highlight": "^1.2.5",
+    "@lezer/markdown": "^1.8.3",
+    "@types/markdown-it": "^14.2.0",
+    "@types/node": "^22.20.8",
+    "@types/vscode": "^1.109.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "highlight.js": "^11.12.0",
+    "jsonc-parser": "^3.3.1",
+    "katex": "^0.19.1",
+    "markdown-it": "^15.0.3",
+    "playwright-core": "^1.66.0",
+    "typescript": "^5.9.3"
+  },
+  "private": true
+}

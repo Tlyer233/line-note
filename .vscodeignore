@@ -1,0 +1,12 @@
+**
+!dist/extension.js
+!dist/editor.js
+!dist/editor.css
+!dist/katex.css
+!dist/fonts/*.woff2
+!package.json
+!README.md
+!LICENSE
+!ThirdPartyNotices.txt
+
+!docs/split-notes.png

@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.test/
+.line-note/
+releases/
+*.vsix
+!/line-note.vsix
+*.tgz
+.DS_Store
+.env
+.env.*
