@@ -2,7 +2,7 @@ import * as v from 'vscode'
 import { make, move, track, stageText, type Note } from './model'
 import { label, parseLines, selected, type Span } from './lines'
 import { Store } from './storage'
-import { render, panelHeight } from './view'
+import { render, panelHeight, type ScrollPosition } from './view'
 import { Gutter } from './gutter'
 import { minPanelHeight, noteType, nextType } from './presentation'
 
@@ -14,6 +14,7 @@ type FileState = {
   markers: Map<string, v.CommentThread>
   anchorDirty: boolean
   box?: Box
+  paused?: Paused
 }
 type Box = {
   data: FileState
@@ -26,10 +27,11 @@ type Box = {
   lineHeight: number
   original: string
   draft: string
-  leave?: NodeJS.Timeout
-  clickInSource?: boolean
+  scroll?: ScrollPosition
+  collapse?: NodeJS.Timeout
   pending?: v.WebviewEditorInset
 }
+type Paused = Pick<Box, 'note' | 'edit' | 'original' | 'draft' | 'selection' | 'scroll' | 'status'>
 type LineArg = { uri: v.Uri; lineNumber: number }
 let ctx: v.ExtensionContext
 let controller: v.CommentController | undefined
@@ -94,9 +96,9 @@ function at(f: FileState, line: number) {
   return allNotes(f).find((n) => !n.detached && n.line === line)
 }
 function allNotes(f: FileState) {
-  const current = f.box
+  const current = f.box ?? f.paused
   const all = [...f.store.notes]
-  if (current?.data === f && !all.includes(current.note)) all.push(current.note)
+  if (current && !all.includes(current.note)) all.push(current.note)
   return all
 }
 let refreshTimer: NodeJS.Timeout | undefined
@@ -191,6 +193,7 @@ async function ensure(doc: v.TextDocument) {
         current.status = status
         post(current, { type: 'status', status })
       }
+      if (f.paused) f.paused.status = status
       if (status === 'saved') {
         markers(f)
         if (f.doc.isClosed) release(f)
@@ -234,36 +237,27 @@ function disposeNative(b: Box) {
     post(b, { type: 'prefix', text: prefix })
   }
 }
-// Let a gutter mouse-up toggle the same note before handling the blur.
-function leave(b: Box, sourceClick = false) {
-  if (!exists(b)) return
-  if (sourceClick) b.clickInSource = true
+// Blur can mean the sidebar, a terminal, the outline of another note, or even
+// another application. Save in all cases. Only a mouse action in the source
+// editor can schedule an automatic collapse.
+function saveOnBlur(b: Box) {
+  if (focusTarget === b) focusTarget = undefined
+  if (!b.draft.trim() && b.note.description.trim()) {
+    b.draft = b.note.description
+    post(b, { type: 'restore', text: b.draft })
+  }
   void b.data.store.flush()
-  if (b.leave) return
-  b.leave = setTimeout(() => {
-    b.leave = undefined
-    if (!exists(b)) return
-    const otherPane = win.visibleTextEditors.some(
-      (ed) => ed.document !== b.data.doc && source(ed.document),
-    )
-    const sameSource = b.clickInSource
-    b.clickInSource = false
-    // In a split, losing iframe focus alone does not mean the user clicked
-    // this file's source. Only a click in this source should collapse it.
-    if (!sameSource && otherPane && b.note.description.trim()) {
-      if (!b.draft.trim()) {
-        b.draft = b.note.description
-        post(b, { type: 'restore', text: b.draft })
-      }
-      return
-    }
-    close(b)
-  }, 155)
+}
+function sourceClicked(b: Box) {
+  if (b.collapse) return
+  cancelResize(b)
+  // Allow a pending blur message or a gutter toggle to finish first.
+  b.collapse = setTimeout(() => close(b), 100)
 }
 function close(b: Box, remove = true) {
   if (!exists(b)) return
   disposeNative(b)
-  clearTimeout(b.leave)
+  clearTimeout(b.collapse)
   markRange(b, false)
   if (focusTarget === b) focusTarget = undefined
   b.data.box = undefined
@@ -271,6 +265,22 @@ function close(b: Box, remove = true) {
   b.pending?.dispose()
   if (remove) b.view.dispose()
   void b.data.store.flush()
+}
+function hasTab(f: FileState) {
+  return win.tabGroups.all.some((group) =>
+    group.tabs.some(
+      ({ input }) => input instanceof v.TabInputText && input.uri.toString() === key(f.doc),
+    ),
+  )
+}
+// VS Code destroys the inset when a tab is hidden. Remember only the reading
+// or editing state, without retaining a disposed editor or an iframe.
+function pause(b: Box, remove = true) {
+  if (!exists(b)) return
+  close(b, remove)
+  if (b.collapse || !enabled || b.data.doc.isClosed || !hasTab(b.data)) return
+  const { note, edit, original, draft, selection, scroll, status } = b
+  b.data.paused = { note, edit, original, draft, selection, scroll, status }
 }
 function lineHeightOf(editor: v.TextEditor) {
   const conf = ws.getConfiguration('editor', editor.document)
@@ -288,7 +298,7 @@ function inset(editor: v.TextEditor, n: Note, rows: number) {
 }
 function listen(b: Box, view: v.WebviewEditorInset) {
   view.onDidDispose(() => {
-    if (b.view === view) close(b, false)
+    if (b.view === view) pause(b, false)
   })
   view.webview.onDidReceiveMessage((msg) => {
     if (b.view !== view || !exists(b)) return
@@ -366,7 +376,9 @@ function present(
   if (previous && current !== previous) return
   if (current && current !== previous) close(current)
   const lineHeight = lineHeightOf(editor)
-  const draft = previous?.draft ?? n.description
+  const paused = f.paused?.note === n ? f.paused : undefined
+  const state = previous ?? paused
+  const draft = state?.draft ?? n.description
   const rows = height ?? panelHeight(draft, lineHeight)
   const view = inset(editor, n, rows)
   const b: Box = {
@@ -375,18 +387,20 @@ function present(
     view,
     edit,
     native,
-    original: previous?.original ?? n.description,
+    original: state?.original ?? n.description,
     draft,
-    selection: previous?.selection,
-    status: previous?.status,
+    selection: state?.selection,
+    status: state?.status,
+    scroll: state?.scroll,
     lineHeight,
   }
+  f.paused = undefined
   f.box = b
   if (!f.store.notes.includes(n)) gutter.paint(f.doc, allNotes(f))
-  if (!previous || focusTarget === previous) focusTarget = b
+  if (!paused && (!previous || focusTarget === previous)) focusTarget = b
   markRange(b)
   if (previous) {
-    clearTimeout(previous.leave)
+    clearTimeout(previous.collapse)
     disposeNative(previous)
     previous.pending?.dispose()
     previous.view.dispose()
@@ -394,6 +408,7 @@ function present(
   listen(b, view)
   view.webview.html = render(view.webview, ctx.extensionUri, {
     text: draft,
+    scroll: b.scroll,
     noteType: noteType(n.type),
     expanded: outlineExpanded(),
     existing: !!b.original,
@@ -458,19 +473,22 @@ function receive(b: Box, m: any) {
     case 'leave':
       cancelResize(b)
       if (typeof m.text === 'string') change(b, m.text)
-      leave(b)
+      saveOnBlur(b)
+      break
+    case 'position':
+      if (Number.isFinite(m.left) && Number.isFinite(m.top)) b.scroll = { left: m.left, top: m.top }
+      if (Number.isInteger(m.selection) && m.selection >= 0) b.selection = m.selection
       break
     case 'focus':
       focusTarget = b
-      b.clickInSource = false
-      clearTimeout(b.leave)
-      b.leave = undefined
+      clearTimeout(b.collapse)
+      b.collapse = undefined
       break
     case 'edit':
       b.edit = true
       break
     case 'grow':
-      if (b.edit && !b.leave && m.text === b.draft) grow(b, m.rows, m.snapshot)
+      if (b.edit && !b.collapse && m.text === b.draft) grow(b, m.rows, m.snapshot)
       break
     case 'cancelResize':
       cancelResize(b)
@@ -512,7 +530,13 @@ function receive(b: Box, m: any) {
       close(b)
       break
     case 'measure':
-      if (!b.edit && Number.isFinite(m.rows) && Math.min(14, m.rows) !== view.height && m.rows >= 2) {
+      if (
+        !b.edit &&
+        !b.collapse &&
+        Number.isFinite(m.rows) &&
+        Math.min(14, m.rows) !== view.height &&
+        m.rows >= 2
+      ) {
         present(f, n, view.editor, false, undefined, b, Math.min(14, Math.ceil(m.rows)))
       }
       break
@@ -679,15 +703,25 @@ function onText(e: v.TextDocumentChangeEvent) {
 }
 function refresh() {
   if (!enabled) return
-  for (const ed of win.visibleTextEditors)
-    if (source(ed.document)) void ensure(ed.document).catch(report)
   for (const f of files.values())
-    if (f.box && !win.visibleTextEditors.includes(f.box.view.editor)) close(f.box)
+    if (f.box && !win.visibleTextEditors.includes(f.box.view.editor)) pause(f.box)
+  for (const ed of win.visibleTextEditors) {
+    if (!source(ed.document)) continue
+    void ensure(ed.document)
+      .then((f) => {
+        if (!enabled || !f?.paused || f.box || !win.visibleTextEditors.includes(ed)) return
+        const { note, edit } = f.paused
+        if (note.detached) f.paused = undefined
+        else present(f, note, ed, edit)
+      })
+      .catch(report)
+  }
 }
 function off() {
   enabled = false
   for (const f of files.values()) {
     if (f.box) close(f.box)
+    f.paused = undefined
     clearMarkers(f)
     void f.store.flush()
   }
@@ -816,10 +850,14 @@ export function activate(context: v.ExtensionContext) {
     }),
     ws.onDidChangeWorkspaceFolders(() => configure()),
     win.onDidChangeVisibleTextEditors(refresh),
+    win.tabGroups.onDidChangeTabs((e) => {
+      if (e.closed.length)
+        for (const f of files.values()) if (f.paused && !hasTab(f)) f.paused = undefined
+    }),
     win.onDidChangeTextEditorSelection((e) => {
       if (e.kind !== v.TextEditorSelectionChangeKind.Mouse) return
       const box = files.get(key(e.textEditor.document))?.box
-      if (box && !box.native && e.textEditor === box.view.editor) leave(box, true)
+      if (box && !box.native && e.textEditor === box.view.editor) sourceClicked(box)
     }),
     win.onDidChangeActiveTextEditor((ed) => {
       if (ed && source(ed.document)) lastEditor = ed

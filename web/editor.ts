@@ -87,15 +87,22 @@ function finish() {
   cancel()
   post('close', { text: value() })
 }
+function rememberPosition() {
+  if (!activated || finishing) return
+  const pane = editor?.scrollDOM ?? preview
+  post('position', {
+    left: pane.scrollLeft,
+    top: pane.scrollTop,
+    selection: editor?.state.selection.main.head,
+  })
+}
 window.addEventListener('blur', () => {
+  rememberPosition()
   cancel()
   if (activated && !finishing) post('leave', { text: value() })
 })
 window.addEventListener('focus', () => {
   if (activated && !finishing) post('focus')
-})
-document.addEventListener('click', (e) => {
-  if (activated && !e.composedPath().includes($('card'))) finish()
 })
 document.addEventListener('compositionend', fit)
 // The editor and preview each have a single scrolling surface. Keep the
@@ -427,6 +434,7 @@ function edit(client?: { x: number; y: number; line?: number; tex?: string }) {
       })
   editor = new EditorView({ parent: input, state })
   editor.contentDOM.addEventListener('focus', fit)
+  editor.scrollDOM.addEventListener('scroll', rememberPosition)
   fit()
   if (activated) editor.focus()
   if (client) {
@@ -500,6 +508,7 @@ function read() {
   sections = [...body.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6')]
   outline.load(tokens)
   preview.addEventListener('scroll', previewSection)
+  preview.addEventListener('scroll', rememberPosition)
   if (!body.textContent) body.textContent = '点击编辑…'
   preview.addEventListener('click', (e) => {
     if (window.getSelection()?.toString()) return
@@ -535,6 +544,7 @@ window.addEventListener('message', ({ data: m }) => {
   if (m.type === 'activated') {
     activated = true
     document.body.style.visibility = ''
+    if (init.scroll) (editor?.scrollDOM ?? preview).scrollTo(init.scroll.left, init.scroll.top)
     if (!editor && !m.passive) preview.focus({ preventScroll: true })
     if (m.focus) {
       editor?.focus()

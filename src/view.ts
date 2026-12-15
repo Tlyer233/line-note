@@ -2,7 +2,9 @@ import * as v from 'vscode'
 import { randomBytes } from 'node:crypto'
 import { minPanelHeight, type NoteType } from './presentation'
 
+export type ScrollPosition = { left: number; top: number }
 export type Initial = {
+  scroll?: ScrollPosition
   text: string
   noteType: NoteType
   expanded: boolean
