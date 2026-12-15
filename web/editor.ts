@@ -35,6 +35,8 @@ import json from 'highlight.js/lib/languages/json'
 import cpp from 'highlight.js/lib/languages/cpp'
 import type { Initial } from '../src/view'
 import { label } from '../src/lines'
+import { colors, nextType, minPanelHeight } from '../src/presentation'
+import { Outline } from './outline'
 declare function acquireVsCodeApi(): { postMessage: (arg: unknown) => void }
 const api = acquireVsCodeApi()
 const $ = (id: string) => document.getElementById(id)!
@@ -137,8 +139,62 @@ function status(s: string | undefined) {
 status(init.status)
 $('status').onclick = () => post('retry')
 $('fold').onclick = finish
+const kind = $('kind')
+const toggle = $('toggleOutline')
+const nav = $('outline')
+// Clicking either control while typing should keep Enter in the editor.
+for (const button of [kind, toggle]) button.onmousedown = (e) => e.preventDefault()
+function paintKind() {
+  kind.textContent = init.noteType
+  kind.title = '类型 ' + init.noteType + '，点击切换为 ' + nextType(init.noteType)
+  kind.setAttribute('aria-label', kind.title)
+  $('card').style.setProperty('--kind', colors[init.noteType])
+}
+paintKind()
+kind.onclick = () => {
+  init.noteType = nextType(init.noteType)
+  paintKind()
+  post('cycle')
+}
+const outline = new Outline(nav, (row) => {
+  if (editor) {
+    const pos = editor.state.doc.line(Math.min(editor.state.doc.lines, row + 1)).from
+    editor.dispatch({
+      selection: { anchor: pos },
+      effects: EditorView.scrollIntoView(pos, { y: 'start', yMargin: 3, x: 'start', xMargin: 0 }),
+    })
+    editor.focus()
+    return
+  }
+  const heading = preview.querySelector<HTMLElement>('[data-row="' + row + '"]:is(h1,h2,h3,h4,h5,h6)')
+  if (!heading) return
+  preview.scrollLeft = 0
+  preview.scrollTop += heading.getBoundingClientRect().top - preview.getBoundingClientRect().top - 5
+  jumpTop = preview.scrollTop
+  preview.focus({ preventScroll: true })
+})
+let outlineTimer = 0
+function updateOutline() {
+  if (nav.hidden || !editor) return
+  outline.load(md.parse(value(), {}))
+  outline.select(editor.state.doc.lineAt(editor.state.selection.main.head).number - 1)
+}
+function expandOutline(expanded: boolean) {
+  const opening = expanded && nav.hidden
+  nav.hidden = !expanded
+  toggle.setAttribute('aria-expanded', String(expanded))
+  toggle.title = expanded ? '收起大纲' : '展开大纲'
+  if (opening) {
+    if (editor) updateOutline()
+    else previewSection()
+  }
+}
+toggle.onclick = () => {
+  expandOutline(nav.hidden)
+  post('outline', { expanded: !nav.hidden })
+}
 function updateTools(text: string) {
-  $('remove').hidden = !init.existing && !text.trim()
+  ;($('remove') as HTMLButtonElement).disabled = !init.existing && !text.trim()
 }
 updateTools(init.text)
 $('remove').onclick = () => {
@@ -336,8 +392,14 @@ function edit(client?: { x: number; y: number; line?: number; tex?: string }) {
           cancel()
           const text = u.state.doc.toString()
           updateTools(text)
+          if (!nav.hidden) {
+            clearTimeout(outlineTimer)
+            outlineTimer = window.setTimeout(updateOutline, 100)
+          }
           post('change', { text, selection: u.state.selection.main.head })
           fit()
+        } else if (u.selectionSet && !nav.hidden) {
+          outline.select(u.state.doc.lineAt(u.state.selection.main.head).number - 1)
         }
       }),
     ],
@@ -384,7 +446,7 @@ function edit(client?: { x: number; y: number; line?: number; tex?: string }) {
     editor.dispatch({ selection: { anchor }, scrollIntoView: true })
   }
 }
-function read() {
+function markdownParser() {
   hljs.registerLanguage('python', python)
   hljs.registerLanguage('javascript', javascript)
   hljs.registerLanguage('json', json)
@@ -410,8 +472,34 @@ function read() {
   md.renderer.rules.softbreak = md.renderer.rules.hardbreak = () => '<br>'
   md.renderer.rules.link_open = () => '<span class="link">'
   md.renderer.rules.link_close = () => '</span>'
+  return md
+}
+const md = markdownParser()
+let sections: HTMLElement[] = []
+let jumpTop: number | undefined
+function previewSection() {
+  if (editor || nav.hidden || jumpTop === preview.scrollTop) return
+  // A jump near the end can be clamped by scrollHeight. Keep the clicked
+  // heading selected until the reader actually scrolls to a different row.
+  jumpTop = undefined
+  const top = preview.getBoundingClientRect().top + 7
+  let from = 0,
+    to = sections.length
+  while (from < to) {
+    const mid = Math.floor((from + to) / 2)
+    if (sections[mid].getBoundingClientRect().top <= top) from = mid + 1
+    else to = mid
+  }
+  outline.select(Number(sections[from - 1]?.dataset.row ?? -1))
+}
+function read() {
   const body = $('markdown')
-  body.innerHTML = md.render(init.text)
+  const env = {}
+  const tokens = md.parse(init.text, env)
+  body.innerHTML = md.renderer.render(tokens, md.options, env)
+  sections = [...body.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6')]
+  outline.load(tokens)
+  preview.addEventListener('scroll', previewSection)
   if (!body.textContent) body.textContent = '点击编辑…'
   preview.addEventListener('click', (e) => {
     if (window.getSelection()?.toString()) return
@@ -435,7 +523,7 @@ function read() {
     if (editor || finishing) return
     post('measure', {
       rows: Math.max(
-        Math.ceil(60 / init.lineHeight),
+        Math.ceil(minPanelHeight / init.lineHeight),
         Math.ceil((body.offsetHeight + 14) / init.lineHeight),
       ),
     })
@@ -443,6 +531,7 @@ function read() {
   requestAnimationFrame(() => void document.fonts.ready.then(measure))
 }
 window.addEventListener('message', ({ data: m }) => {
+  if (m.type === 'activated' || m.type === 'outline') expandOutline(m.expanded)
   if (m.type === 'activated') {
     activated = true
     document.body.style.visibility = ''
@@ -474,4 +563,5 @@ window.addEventListener('message', ({ data: m }) => {
 if (init.snapshot) document.body.style.visibility = 'hidden'
 if (init.edit) edit()
 else read()
+expandOutline(init.expanded)
 post('ready')

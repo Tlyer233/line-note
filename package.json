@@ -4,7 +4,7 @@
   "publisher": "local",
   "description": "Compact Markdown notes on lines and ranges, stored alongside your workspace.",
   "repository": {"type":"git","url":"https://github.com/Tlyer233/line-note.git"},
-  "version": "0.4.0",
+  "version": "0.5.0",
   "license": "MIT",
   "engines": {
     "vscode": "^1.141.0"
@@ -33,6 +33,12 @@
     "configuration": {
       "title": "Line Note",
       "properties": {
+        "lineNote.outlineExpanded": {
+          "type": "boolean",
+          "scope": "application",
+          "default": false,
+          "description": "在所有笔记中展开 Markdown 大纲。点击笔记左上角的 ≡ 可切换。"
+        },
         "lineNote.enableComments": {
           "type": "boolean",
           "default": true,

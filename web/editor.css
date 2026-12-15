@@ -31,20 +31,18 @@ body {
 #card {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  container-type: inline-size;
+  grid-template-columns: auto auto minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   width: 100%;
   height: 100%;
   overflow: hidden;
   background: color-mix(in srgb, var(--accent) 6%, var(--vscode-editor-background));
   border-radius: 2px 5px 5px 2px;
-  border-left: 2px solid var(--border);
-}
-#card:focus-within {
-  border-left-color: var(--accent);
+  border-left: 2px solid var(--kind);
 }
 #tools {
-  grid-column: 2;
+  grid-column: 1;
   grid-row: 1;
   position: relative;
   display: flex;
@@ -53,7 +51,8 @@ body {
   justify-content: flex-start;
   gap: 1px;
   padding: 1px 3px;
-  min-width: 35px;
+  min-width: 37px;
+  border-right: 1px solid color-mix(in srgb, var(--ink) 10%, transparent);
   z-index: 2;
   font: 11px/1.2 var(--vscode-editor-font-family);
   color: var(--dim);
@@ -108,6 +107,70 @@ button:focus-visible,
   color: var(--vscode-input-foreground);
   padding: 2px 3px;
 }
+#toggleOutline {
+  font: 19px/1 var(--vscode-font-family);
+  padding-bottom: 2px;
+}
+#toggleOutline[aria-expanded='true'] {
+  background: var(--vscode-toolbar-activeBackground, var(--vscode-toolbar-hoverBackground));
+  color: var(--ink);
+}
+#kind {
+  font: 600 10px/1 var(--vscode-editor-font-family, monospace);
+  letter-spacing: -0.2px;
+  background: color-mix(in srgb, var(--kind) 12%, transparent);
+  color: var(--kind);
+}
+#kind:hover {
+  color: #242231;
+  background: var(--kind);
+}
+.vscode-light #kind,
+.vscode-high-contrast-light #kind {
+  background: var(--kind);
+  color: #242231;
+}
+#outline {
+  position: relative;
+  grid-column: 2;
+  grid-row: 1;
+  width: min(33cqw, clamp(105px, 25cqw, 182px));
+  min-width: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--vscode-scrollbarSlider-background) transparent;
+  padding: 4px;
+  border-right: 1px solid color-mix(in srgb, var(--ink) 12%, transparent);
+  color: var(--dim);
+  font-size: clamp(11px, 0.86em, 14px);
+}
+#outline > div {
+  font-size: 11px;
+  padding: 4px;
+}
+#outline button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  height: 1.85em;
+  padding: 0 5px 0 calc(5px + var(--depth) * min(9px, 1.6cqw));
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#outline [data-level='1'] {
+  font-weight: 650;
+  color: var(--ink);
+}
+#outline [aria-current] {
+  background: color-mix(in srgb, var(--kind) 13%, transparent);
+  box-shadow: inset 2px 0 var(--kind);
+  color: var(--ink);
+}
+#remove:disabled {
+  opacity: 0.38;
+  pointer-events: none;
+}
 #remove:hover,
 #remove.confirm,
 .failed {
@@ -116,7 +179,8 @@ button:focus-visible,
 #status {
   position: absolute;
   top: 1px;
-  right: calc(100% + 6px);
+  right: 8px;
+  z-index: 3;
   width: max-content;
   font-weight: bold;
   font-size: 12px;
@@ -139,7 +203,7 @@ button:focus-visible,
 }
 #preview,
 #input {
-  grid-column: 1;
+  grid-column: 3;
   grid-row: 1;
   height: 100%;
   min-width: 0;

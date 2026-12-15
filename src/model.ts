@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto'
 
 import { span, type Span } from './lines.ts'
+import type { NoteType } from './presentation.ts'
 
 export type Note = Span & {
   id: string
   file: string
   startAnchor?: string
   startContext?: string
+  type?: NoteType
   description: string
   anchor: string
   context?: string

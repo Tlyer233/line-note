@@ -3,6 +3,8 @@ import { make, move, track, stageText, type Note } from './model'
 import { label, parseLines, selected, type Span } from './lines'
 import { Store } from './storage'
 import { render, panelHeight } from './view'
+import { Gutter } from './gutter'
+import { minPanelHeight, noteType, nextType } from './presentation'
 
 const { workspace: ws, window: win, commands } = v
 type Native = { thread: v.CommentThread; input?: v.TextDocument }
@@ -44,6 +46,12 @@ const key = (doc: v.TextDocument) => doc.uri.toString()
 let focusTarget: Box | undefined
 let highlight: v.TextEditorDecorationType
 let ranges: v.TextEditorDecorationType
+const gutter = new Gutter()
+const outlineExpanded = () => ws.getConfiguration('lineNote').get('outlineExpanded', false)
+function broadcastOutline() {
+  const expanded = outlineExpanded()
+  for (const { box } of files.values()) if (box) post(box, { type: 'outline', expanded })
+}
 const exists = (box: Box) => box.data.box === box
 const report = (e: unknown) => void win.showErrorMessage('Line Note · ' + (e as Error).message)
 const ownInput = (d?: v.TextDocument) => d?.uri.scheme === 'comment' && d.uri.authority === 'line-note'
@@ -131,6 +139,7 @@ function markers(f: FileState) {
       t.comments = [{ author: { name: 'Line Note' }, body: text, mode: v.CommentMode.Preview }]
   }
   for (const ed of win.visibleTextEditors) if (ed.document === f.doc) ed.setDecorations(ranges, hints)
+  gutter.paint(f.doc, allNotes(f))
   for (const [id, t] of f.markers)
     if (!active.has(id)) {
       f.markers.delete(id)
@@ -148,6 +157,7 @@ function markRange(b: Box, show = true) {
   b.view.editor.setDecorations(highlight, area)
 }
 function clearMarkers(f: FileState) {
+  gutter.paint(f.doc, [])
   for (const ed of win.visibleTextEditors) if (ed.document === f.doc) ed.setDecorations(ranges, [])
   for (const t of f.markers.values()) t.dispose()
   f.markers.clear()
@@ -257,6 +267,7 @@ function close(b: Box, remove = true) {
   markRange(b, false)
   if (focusTarget === b) focusTarget = undefined
   b.data.box = undefined
+  if (!b.data.store.notes.includes(b.note)) gutter.paint(b.data.doc, b.data.store.notes)
   b.pending?.dispose()
   if (remove) b.view.dispose()
   void b.data.store.flush()
@@ -313,7 +324,12 @@ function grow(b: Box, rows: number, snapshot: unknown) {
     b.view = next
     listen(b, next)
     old.dispose()
-    post(b, { type: 'activated', focus: focusTarget === b, passive: focusTarget !== b })
+    post(b, {
+      type: 'activated',
+      expanded: outlineExpanded(),
+      focus: focusTarget === b,
+      passive: focusTarget !== b,
+    })
   })
   next.onDidDispose(() => {
     clearTimeout(timer)
@@ -321,6 +337,8 @@ function grow(b: Box, rows: number, snapshot: unknown) {
   })
   next.webview.html = render(next.webview, ctx.extensionUri, {
     text: b.draft,
+    noteType: noteType(b.note.type),
+    expanded: outlineExpanded(),
     existing: !!b.original,
     startLine: b.note.startLine,
     line: b.note.line,
@@ -364,6 +382,7 @@ function present(
     lineHeight,
   }
   f.box = b
+  if (!f.store.notes.includes(n)) gutter.paint(f.doc, allNotes(f))
   if (!previous || focusTarget === previous) focusTarget = b
   markRange(b)
   if (previous) {
@@ -375,6 +394,8 @@ function present(
   listen(b, view)
   view.webview.html = render(view.webview, ctx.extensionUri, {
     text: draft,
+    noteType: noteType(n.type),
+    expanded: outlineExpanded(),
     existing: !!b.original,
     startLine: b.note.startLine,
     line: n.line,
@@ -408,7 +429,31 @@ function receive(b: Box, m: any) {
   switch (m.type) {
     case 'ready':
       disposeNative(b)
-      post(b, { type: 'activated', focus: b.edit && focusTarget === b, passive: focusTarget !== b })
+      post(b, {
+        type: 'activated',
+        expanded: outlineExpanded(),
+        focus: b.edit && focusTarget === b,
+        passive: focusTarget !== b,
+      })
+      break
+    case 'outline':
+      if (typeof m.expanded === 'boolean')
+        void ws
+          .getConfiguration('lineNote')
+          .update('outlineExpanded', m.expanded, v.ConfigurationTarget.Global)
+          .then(undefined, (err) => {
+            broadcastOutline()
+            post(b, { type: 'error', text: '无法保存大纲偏好，' + err.message })
+          })
+      break
+    case 'cycle':
+      cancelResize(b)
+      n.type = nextType(noteType(n.type))
+      gutter.paint(f.doc, allNotes(f))
+      if (f.store.notes.includes(n)) {
+        f.store.changed()
+        void f.store.flush()
+      }
       break
     case 'leave':
       cancelResize(b)
@@ -524,7 +569,7 @@ function keepPosition(ed: v.TextEditor, line?: number) {
   if (line !== undefined) {
     // If the last row is clicked, leave just enough room to see the input.
     // Count visible rows, skipping folds at the top of the viewport.
-    const space = Math.min(3, Math.ceil(60 / lineHeightOf(ed)))
+    const space = Math.ceil(minPanelHeight / lineHeightOf(ed))
     let shift = Math.min(space, Math.max(0, line + space - bottom))
     if (bottom < ed.document.lineCount - 1 && shift > 0) {
       for (const range of rows) {
@@ -751,7 +796,7 @@ export function activate(context: v.ExtensionContext) {
     isWholeLine: true,
     rangeBehavior: v.DecorationRangeBehavior.ClosedClosed,
   })
-  ctx.subscriptions.push(highlight, ranges)
+  ctx.subscriptions.push(highlight, ranges, gutter)
   // Keep focus detection and typing local to the UI host, even over SSH.
   const timer = setInterval(() => {
     if (enabled && win.visibleTextEditors.length) handleThread()
@@ -760,6 +805,14 @@ export function activate(context: v.ExtensionContext) {
     { dispose: () => clearInterval(timer) },
     ws.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('lineNote.enableComments')) configure()
+      if (e.affectsConfiguration('lineNote.outlineExpanded')) broadcastOutline()
+      if (
+        enabled &&
+        ['editor.folding', 'editor.showFoldingControls', 'editor.glyphMargin', 'comments.visible'].some(
+          (name) => e.affectsConfiguration(name),
+        )
+      )
+        for (const f of files.values()) gutter.paint(f.doc, allNotes(f))
     }),
     ws.onDidChangeWorkspaceFolders(() => configure()),
     win.onDidChangeVisibleTextEditors(refresh),
