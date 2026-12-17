@@ -187,13 +187,36 @@ async function ensure(doc: v.TextDocument) {
     if (doc.isClosed || !enabled) return
     const f: FileState = { doc, store, markers: new Map(), anchorDirty: false }
     files.set(k, f)
+    store.onRebase = (changed) => {
+      if (f.doc.isClosed || files.get(k) !== f) return
+      const lost = detached(f).length
+      track(f.store.notes, f.doc)
+      // A disk change can move, replace or remove a visible note. Its webview
+      // must not post the old text back into the newly merged model on blur.
+      const b = f.box
+      if (b && (changed.has(b.note.id) || b.note.detached || b.view.line !== b.note.line - 1)) {
+        if (!f.store.notes.includes(b.note) || b.note.detached) close(b)
+        else {
+          b.original = b.draft = b.note.description
+          present(f, b.note, b.view.editor, b.edit, undefined, b)
+        }
+      }
+      if (f.paused && changed.has(f.paused.note.id)) {
+        const n = f.paused.note
+        if (n.detached || !f.store.notes.includes(n)) f.paused = undefined
+        else f.paused.original = f.paused.draft = n.description
+      }
+      markers(f)
+      if (lost !== detached(f).length) warnDetached(f)
+      else updateContext()
+    }
     store.onStatus = (status) => {
       const current = f.box
       if (current) {
-        current.status = status
-        post(current, { type: 'status', status })
+        current.status = store.statusFor(current.note.id, status)
+        post(current, { type: 'status', status: current.status })
       }
-      if (f.paused) f.paused.status = status
+      if (f.paused) f.paused.status = store.statusFor(f.paused.note.id, status)
       if (status === 'saved') {
         markers(f)
         if (f.doc.isClosed) release(f)
@@ -390,7 +413,7 @@ function present(
     original: state?.original ?? n.description,
     draft,
     selection: state?.selection,
-    status: state?.status,
+    status: f.store.statusFor(n.id, state?.status),
     scroll: state?.scroll,
     lineHeight,
   }

@@ -166,6 +166,32 @@ function locate(d: Source, edge: Edge, matches: number[]) {
   return row || undefined
 }
 
+// An agent may move a Markdown section and change its heading depth in one
+// rewrite. Only use an unambiguous title, and ignore headings in fenced code.
+function heading(s?: string) {
+  return s
+    ?.match(/^#{1,6}[ \t]+(.+)$/)?.[1]
+    .replace(/[ \t]+#+$/, '')
+    .trim()
+}
+function headingRows(d: Source, wanted: Set<string>) {
+  const rows = new Map<string, number>()
+  let fence = ''
+  for (let i = 1; i <= d.lineCount; i++) {
+    const line = d.lineAt(i - 1).text
+    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+    if (fence) {
+      if (delimiter?.[1].startsWith(fence) && !delimiter[2].trim()) fence = ''
+    } else if (delimiter) fence = delimiter[1]
+    else if (!/^(?: {4}|\t)/.test(line)) {
+      const title = heading(line.trim())
+      if (title && wanted.has(title)) rows.set(title, rows.has(title) ? 0 : i)
+    }
+  }
+  return rows
+}
+const markdownFile = (n: Note) => /\.(?:md|mdx|markdown)$/i.test(n.file)
+
 // Start points may coincide freely. Only the ending row owns a bubble.
 // If either endpoint is lost, keep the original pair for undo / relocation.
 export function track(notes: Note[], d: Source, changes?: readonly Change[]) {
@@ -178,7 +204,9 @@ export function track(notes: Note[], d: Source, changes?: readonly Change[]) {
   const pending: Edge[] = []
   const found = new Map<Edge, { line: number; column: number }>()
   const candidates = new Map<string, number[]>()
-  function resolve(e: Edge, detached = false) {
+  const titles = new Map<Edge, string>()
+  function resolve(e: Edge, note: Note) {
+    const detached = note.detached
     const result = detached ? undefined : edits ? project(e, edits) : e
     if (
       result &&
@@ -192,6 +220,8 @@ export function track(notes: Note[], d: Source, changes?: readonly Change[]) {
     } else if (e.anchor !== undefined) {
       pending.push(e)
       candidates.set(e.anchor, [])
+      const title = markdownFile(note) && heading(e.anchor)
+      if (title) titles.set(e, title)
     }
     return e
   }
@@ -199,14 +229,18 @@ export function track(notes: Note[], d: Source, changes?: readonly Change[]) {
     if (
       n.detached &&
       edits &&
-      !edits.some((c) => c.text.includes(n.anchor) || (n.startAnchor && c.text.includes(n.startAnchor)))
+      !edits.some((c) =>
+        [n.anchor, n.startAnchor].some(
+          (anchor) =>
+            anchor !== undefined &&
+            (c.text.includes(anchor) ||
+              (markdownFile(n) && !!heading(anchor) && c.text.includes(heading(anchor)!))),
+        ),
+      )
     )
       return
     const col = columns.get(n)
-    const end = resolve(
-      { line: n.line, column: col?.end ?? 0, anchor: n.anchor, context: n.context },
-      n.detached,
-    )
+    const end = resolve({ line: n.line, column: col?.end ?? 0, anchor: n.anchor, context: n.context }, n)
     const start =
       n.startLine === undefined
         ? end
@@ -217,14 +251,16 @@ export function track(notes: Note[], d: Source, changes?: readonly Change[]) {
               anchor: n.startAnchor,
               context: n.startContext,
             },
-            n.detached,
+            n,
           )
     return { n, start, end, recovered: !found.has(end) }
   })
   if (pending.length) {
     for (let i = 1; i <= d.lineCount; i++) candidates.get(text(d, i)!)?.push(i)
+    const byTitle = titles.size ? headingRows(d, new Set(titles.values())) : undefined
     for (const edge of pending) {
-      const line = locate(d, edge, candidates.get(edge.anchor!)!)
+      const matches = candidates.get(edge.anchor!)!
+      const line = locate(d, edge, matches) ?? (!matches.length && byTitle?.get(titles.get(edge)!))
       if (line) found.set(edge, { line, column: firstColumn(d, line) })
     }
   }
