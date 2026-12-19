@@ -33,7 +33,7 @@ export function render(web: v.Webview, root: v.Uri, initial: Initial) {
         <button id="toggleOutline" aria-label="大纲" aria-controls="outline" aria-expanded="false" title="展开大纲">≡</button>
         <button id="line" title="修改行号或范围，例如 18 或 48-62"></button><input id="target" aria-label="行号或范围" placeholder="48-62" maxlength="25" spellcheck="false" hidden>
         <button id="remove" aria-label="删除" title="删除笔记"><svg viewBox="0 0 16 16"><path d="M2 4h12M6 4V2h4v2M4 4l.6 10h6.8L12 4M6.5 6v5.5M9.5 6v5.5"/></svg></button>
-        <button id="fold" aria-label="收起" title="保存并收起 (Enter)"><svg viewBox="0 0 16 16"><path d="m3 10 5-5 5 5"/></svg></button>
+        <button id="fold" aria-label="收起" title="保存并收起 (Esc)"><svg viewBox="0 0 16 16"><path d="m3 10 5-5 5 5"/></svg></button>
         <button id="kind"></button>
       </aside>
       <nav id="outline" aria-label="笔记内大纲" hidden></nav>

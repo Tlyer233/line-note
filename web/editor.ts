@@ -247,12 +247,15 @@ window.addEventListener(
   (e) => {
     if (e.target === target || e.isComposing || e.keyCode === 229 || editor?.composing) return
     if (e.key !== 'Enter' && e.key !== 'Escape') return
-    if (e.key === 'Enter' && (e.target instanceof HTMLButtonElement || e.target === preview)) return
+    if (
+      e.key === 'Enter' &&
+      (!editor || !editor.hasFocus || !(e.target instanceof Node) || !input.contains(e.target))
+    )
+      return
     e.preventDefault()
     e.stopPropagation()
-    if (e.key === 'Enter' && e.shiftKey && editor) {
-      insertNewlineContinueMarkup(editor) || insertNewlineAndIndent(editor)
-    } else finish()
+    if (e.key === 'Escape') finish()
+    else if (editor) insertNewlineContinueMarkup(editor) || insertNewlineAndIndent(editor)
   },
   true,
 )
@@ -380,7 +383,7 @@ function edit(client?: { x: number; y: number; line?: number; tex?: string }) {
   const config = {
     extensions: [
       history(),
-      placeholder('写笔记…  Enter 保存，Shift + Enter 换行'),
+      placeholder('写笔记…  Enter 换行，Esc 收起'),
       syntaxHighlighting(style),
       markdown({
         base: markdownLanguage,

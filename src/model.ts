@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 
+import { heading, offsets, recoveryIndex } from './recovery.ts'
 import { span, type Span } from './lines.ts'
 import type { NoteType } from './presentation.ts'
 
@@ -83,11 +84,13 @@ export function serialize(notes: Note[]) {
 function text(d: Source, line: number) {
   return line < 1 || line > d.lineCount ? undefined : d.lineAt(line - 1).text.trim()
 }
-function context(d: Source, line: number) {
-  return [-1, 1, -2, 2]
+const signature = (s: string) => hash(s).slice(0, 12)
+function context(d: Source, line: number, size = 4) {
+  return offsets
+    .slice(0, size)
     .map((i) => {
       const s = text(d, line + i)
-      return s ? hash(s).slice(0, 12) : '-'
+      return s ? signature(s) : '-'
     })
     .join('.')
 }
@@ -102,11 +105,12 @@ export function bind(n: Note, d: Source, line: number, startLine = line) {
   if (line > d.lineCount) throw Error('行号超出当前文件范围')
   n.line = line
   n.anchor = text(d, line)!
-  n.context = context(d, line)
+  const size = markdownFile(n) ? offsets.length : 4
+  n.context = context(d, line, size)
   if (range.startLine !== undefined) {
     n.startLine = startLine
     n.startAnchor = text(d, startLine)!
-    n.startContext = context(d, startLine)
+    n.startContext = context(d, startLine, size)
   } else {
     delete n.startLine
     delete n.startAnchor
@@ -156,7 +160,7 @@ function locate(d: Source, edge: Edge, matches: number[]) {
   let best = 0,
     row = 0
   for (const i of matches) {
-    const near = context(d, i).split('.')
+    const near = context(d, i, old.length).split('.')
     const score = old.reduce((s, v, j) => s + (v !== '-' && v === near[j] ? (j < 2 ? 3 : 1) : 0), 0)
     if (score > best) {
       best = score
@@ -166,30 +170,6 @@ function locate(d: Source, edge: Edge, matches: number[]) {
   return row || undefined
 }
 
-// An agent may move a Markdown section and change its heading depth in one
-// rewrite. Only use an unambiguous title, and ignore headings in fenced code.
-function heading(s?: string) {
-  return s
-    ?.match(/^#{1,6}[ \t]+(.+)$/)?.[1]
-    .replace(/[ \t]+#+$/, '')
-    .trim()
-}
-function headingRows(d: Source, wanted: Set<string>) {
-  const rows = new Map<string, number>()
-  let fence = ''
-  for (let i = 1; i <= d.lineCount; i++) {
-    const line = d.lineAt(i - 1).text
-    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
-    if (fence) {
-      if (delimiter?.[1].startsWith(fence) && !delimiter[2].trim()) fence = ''
-    } else if (delimiter) fence = delimiter[1]
-    else if (!/^(?: {4}|\t)/.test(line)) {
-      const title = heading(line.trim())
-      if (title && wanted.has(title)) rows.set(title, rows.has(title) ? 0 : i)
-    }
-  }
-  return rows
-}
 const markdownFile = (n: Note) => /\.(?:md|mdx|markdown)$/i.test(n.file)
 
 // Start points may coincide freely. Only the ending row owns a bubble.
@@ -204,24 +184,35 @@ export function track(notes: Note[], d: Source, changes?: readonly Change[]) {
   const pending: Edge[] = []
   const found = new Map<Edge, { line: number; column: number }>()
   const candidates = new Map<string, number[]>()
-  const titles = new Map<Edge, string>()
+  const markdown = new Set<Edge>()
+  const inferred = new Set<Edge>()
   function resolve(e: Edge, note: Note) {
     const detached = note.detached
     const result = detached ? undefined : edits ? project(e, edits) : e
+    // VS Code can report a whole-section rewrite starting after a shared
+    // prefix (e.g. "#### "). The prefix alone cannot pin a moved heading.
+    const rewritten =
+      edits &&
+      result &&
+      e.anchor &&
+      markdownFile(note) &&
+      edits.some((c) => c.range.start.line === e.line - 1 && c.range.end.line > c.range.start.line) &&
+      text(d, result.line) !== e.anchor
     if (
       result &&
+      !rewritten &&
       result.line >= 1 &&
       result.line <= d.lineCount &&
       (edits ||
         e.anchor === undefined ||
-        (text(d, result.line) === e.anchor && (!e.context || e.context === context(d, result.line))))
+        (text(d, result.line) === e.anchor &&
+          (!e.context || e.context === context(d, result.line, e.context.split('.').length))))
     ) {
       found.set(e, result)
     } else if (e.anchor !== undefined) {
       pending.push(e)
       candidates.set(e.anchor, [])
-      const title = markdownFile(note) && heading(e.anchor)
-      if (title) titles.set(e, title)
+      if (markdownFile(note)) markdown.add(e)
     }
     return e
   }
@@ -229,13 +220,12 @@ export function track(notes: Note[], d: Source, changes?: readonly Change[]) {
     if (
       n.detached &&
       edits &&
-      !edits.some((c) =>
-        [n.anchor, n.startAnchor].some(
-          (anchor) =>
-            anchor !== undefined &&
-            (c.text.includes(anchor) ||
-              (markdownFile(n) && !!heading(anchor) && c.text.includes(heading(anchor)!))),
-        ),
+      !edits.some(
+        (c) =>
+          c.text.includes(n.anchor) ||
+          (n.startAnchor && c.text.includes(n.startAnchor)) ||
+          (markdownFile(n) &&
+            (c.range.start.line !== c.range.end.line || c.text.length > 1 || c.text.includes('\n'))),
       )
     )
       return
@@ -257,45 +247,57 @@ export function track(notes: Note[], d: Source, changes?: readonly Change[]) {
   })
   if (pending.length) {
     for (let i = 1; i <= d.lineCount; i++) candidates.get(text(d, i)!)?.push(i)
-    const byTitle = titles.size ? headingRows(d, new Set(titles.values())) : undefined
+    let recover: ReturnType<typeof recoveryIndex> | undefined
     for (const edge of pending) {
       const matches = candidates.get(edge.anchor!)!
-      const line = locate(d, edge, matches) ?? (!matches.length && byTitle?.get(titles.get(edge)!))
+      let line = locate(d, edge, matches)
+      if (markdown.has(edge) && (!line || heading(edge.anchor!))) {
+        recover ??= recoveryIndex(
+          Array.from({ length: d.lineCount }, (_, i) => d.lineAt(i).text),
+          signature,
+        )
+        const inferredLine = recover(edge.anchor!, edge.context)
+        if (!line && inferredLine) inferred.add(edge)
+        line = inferredLine ?? line
+      }
       if (line) found.set(edge, { line, column: firstColumn(d, line) })
     }
   }
   let changed = false
   const used = new Set<number>()
   // Keep a surviving note in preference to an ambiguous relocation.
-  for (const recovered of [false, true])
-    for (const pair of pairs) {
-      if (!pair || pair.recovered !== recovered) continue
-      const n = pair.n,
-        start = found.get(pair.start),
-        end = found.get(pair.end)
-      if (!start || !end || start.line > end.line || used.has(end.line)) {
-        if (!n.detached) {
-          n.detached = true
-          changed = true
-        }
-        continue
-      }
-      used.add(end.line)
-      const first = start.line === end.line ? undefined : start.line
-      if (
-        n.detached ||
-        n.line !== end.line ||
-        n.startLine !== first ||
-        n.anchor !== text(d, end.line) ||
-        n.context !== context(d, end.line) ||
-        (first && (n.startAnchor !== text(d, first) || n.startContext !== context(d, first)))
-      ) {
-        bind(n, d, end.line, start.line)
+  const priority = (pair: (typeof pairs)[number]) =>
+    !pair ? 9 : (pair.n.detached ? 3 : 0) + (inferred.has(pair.end) ? 2 : pair.recovered ? 1 : 0)
+  for (const pair of pairs.sort((a, b) => priority(a) - priority(b))) {
+    if (!pair) continue
+    const n = pair.n,
+      start = found.get(pair.start),
+      end = found.get(pair.end)
+    if (!start || !end || start.line > end.line || used.has(end.line)) {
+      if (!n.detached) {
+        n.detached = true
         changed = true
       }
-      const col = (e: { line: number; column: number }) =>
-        edits ? Math.min(d.lineAt(e.line - 1).text.length, e.column) : firstColumn(d, e.line)
-      columns.set(n, { start: col(start), end: col(end) })
+      continue
     }
+    used.add(end.line)
+    const first = start.line === end.line ? undefined : start.line
+    // Upgrade old Markdown fingerprints only after establishing the position.
+    const size = markdownFile(n) ? offsets.length : 4
+    if (
+      n.detached ||
+      n.line !== end.line ||
+      n.startLine !== first ||
+      n.anchor !== text(d, end.line) ||
+      n.context !== context(d, end.line, size) ||
+      (first && (n.startAnchor !== text(d, first) || n.startContext !== context(d, first, size)))
+    ) {
+      bind(n, d, end.line, start.line)
+      changed = true
+    }
+    const col = (e: { line: number; column: number }) =>
+      edits ? Math.min(d.lineAt(e.line - 1).text.length, e.column) : firstColumn(d, e.line)
+    columns.set(n, { start: col(start), end: col(end) })
+  }
   return changed
 }

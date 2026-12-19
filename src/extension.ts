@@ -48,6 +48,7 @@ const key = (doc: v.TextDocument) => doc.uri.toString()
 let focusTarget: Box | undefined
 let highlight: v.TextEditorDecorationType
 let ranges: v.TextEditorDecorationType
+let recovery: v.StatusBarItem
 const gutter = new Gutter()
 const outlineExpanded = () => ws.getConfiguration('lineNote').get('outlineExpanded', false)
 function broadcastOutline() {
@@ -75,22 +76,17 @@ function detached(data: FileState) {
   return data.store.notes.filter((n) => n.detached)
 }
 function updateContext() {
+  const doc = win.activeTextEditor?.document
+  const f = enabled && doc && files.get(key(doc))
+  const count = f ? detached(f).length : 0
   void commands.executeCommand(
     'setContext',
     'lineNote.hasDetached',
-    enabled && [...files.values()].some((f) => detached(f).length > 0),
+    enabled && [...files.values()].some((file) => detached(file).length > 0),
   )
-}
-function warnDetached(f: FileState) {
-  updateContext()
-  if (!detached(f).length) return
-  void win.showWarningMessage(
-    'Line Note · ' +
-      f.store.file.split('/').pop() +
-      ' 有 ' +
-      detached(f).length +
-      ' 条笔记找不到原文。右键目标行号可重新定位。',
-  )
+  if (!count) return recovery.hide()
+  recovery.text = '$(comment-discussion) 待定位 ' + count
+  recovery.show()
 }
 function at(f: FileState, line: number) {
   return allNotes(f).find((n) => !n.detached && n.line === line)
@@ -174,7 +170,7 @@ async function ensure(doc: v.TextDocument) {
     if (found.doc !== doc) {
       found.doc = doc
       if (track(found.store.notes, doc)) found.store.changed()
-      warnDetached(found)
+      updateContext()
     }
     markers(found)
     return found
@@ -189,7 +185,6 @@ async function ensure(doc: v.TextDocument) {
     files.set(k, f)
     store.onRebase = (changed) => {
       if (f.doc.isClosed || files.get(k) !== f) return
-      const lost = detached(f).length
       track(f.store.notes, f.doc)
       // A disk change can move, replace or remove a visible note. Its webview
       // must not post the old text back into the newly merged model on blur.
@@ -207,8 +202,7 @@ async function ensure(doc: v.TextDocument) {
         else f.paused.original = f.paused.draft = n.description
       }
       markers(f)
-      if (lost !== detached(f).length) warnDetached(f)
-      else updateContext()
+      updateContext()
     }
     store.onStatus = (status) => {
       const current = f.box
@@ -227,7 +221,7 @@ async function ensure(doc: v.TextDocument) {
       else store.changed()
     }
     markers(f)
-    warnDetached(f)
+    updateContext()
     return f
   })()
   loading.set(k, waiting)
@@ -722,7 +716,7 @@ function onText(e: v.TextDocumentChangeEvent) {
       post(b, { type: 'line', line: b.note.line, startLine: b.note.startLine })
     }
   }
-  if (count !== detached(f).length) warnDetached(f)
+  if (count !== detached(f).length) updateContext()
 }
 function refresh() {
   if (!enabled) return
@@ -810,14 +804,14 @@ async function run(arg?: LineArg, recover = false) {
   const f = await ensure(ed.document)
   if (!f) return
   const selection = selected(ed.selection)
-  const location =
+  let location =
     arg?.lineNumber !== undefined &&
     (arg.lineNumber < (selection.startLine ?? selection.line) || arg.lineNumber > selection.line)
       ? { line: arg.lineNumber }
       : selection
   const line = location.line
   if (recover) {
-    if (at(f, line)) throw Error('该行已有笔记')
+    if (arg?.lineNumber && at(f, line)) throw Error('该行已有笔记')
     const notes = detached(f)
     if (!notes.length) {
       void win.showInformationMessage('当前文件没有未定位的笔记。')
@@ -826,23 +820,60 @@ async function run(arg?: LineArg, recover = false) {
     const result = await win.showQuickPick(
       notes.map((n) => ({
         label: '原 ' + label(n) + '  ' + n.description.split('\n')[0],
-        description: n.anchor,
+        detail: n.anchor,
         n,
       })),
-      { title: '重新定位到第 ' + line + ' 行' },
+      {
+        title: arg?.lineNumber ? '重新定位到第 ' + line + ' 行' : '选择要重新定位的笔记',
+        matchOnDetail: true,
+      },
     )
     if (!result) return
-    move(allNotes(f), result.n, f.doc, line, location.startLine)
+    if (!arg?.lineNumber) {
+      const value = await win.showInputBox({
+        title: '重新定位 · ' + result.label,
+        value: label(location).slice(1),
+        prompt: '输入当前文件的行号或范围，例如 18 或 48-62',
+        validateInput(value) {
+          try {
+            const target = parseLines(value)
+            if (target.line > f.doc.lineCount) return '行号超出当前文件范围'
+            if (at(f, target.line)) return '结束行已有笔记'
+          } catch (e) {
+            return (e as Error).message
+          }
+        },
+      })
+      if (!value) return
+      location = parseLines(value)
+    }
+    if (
+      !result.n.detached ||
+      !f.store.notes.includes(result.n) ||
+      f.doc.isClosed ||
+      ed.document !== f.doc
+    )
+      return
+    move(allNotes(f), result.n, f.doc, location.line, location.startLine)
     f.store.changed()
     markers(f)
     updateContext()
     void f.store.flush()
+    ed.revealRange(
+      f.doc.lineAt(location.line - 1).range,
+      v.TextEditorRevealType.InCenterIfOutsideViewport,
+    )
   }
   toggleLine(f, ed, location)
 }
 export function activate(context: v.ExtensionContext) {
   ctx = context
   closed = false
+  recovery = win.createStatusBarItem('lineNote.relocate', v.StatusBarAlignment.Right, 80)
+  recovery.name = 'Line Note · 待定位'
+  recovery.command = 'lineNote.relocate'
+  recovery.tooltip = '原文已更改，笔记已保留。点击选择笔记并指定新行号。'
+  ctx.subscriptions.push(recovery)
   highlight = win.createTextEditorDecorationType({
     isWholeLine: true,
     rangeBehavior: v.DecorationRangeBehavior.ClosedClosed,
@@ -883,6 +914,7 @@ export function activate(context: v.ExtensionContext) {
       if (box && !box.native && e.textEditor === box.view.editor) sourceClicked(box)
     }),
     win.onDidChangeActiveTextEditor((ed) => {
+      updateContext()
       if (ed && source(ed.document)) lastEditor = ed
       if (ownInput(ed?.document)) setImmediate(handleThread)
     }),
@@ -894,6 +926,11 @@ export function activate(context: v.ExtensionContext) {
     ws.onDidChangeTextDocument(onText),
     ws.onDidSaveTextDocument((doc) => {
       const f = files.get(key(doc))
+      if (f && f.doc === doc && detached(f).length && track(f.store.notes, doc)) {
+        f.anchorDirty = true
+        markers(f)
+        updateContext()
+      }
       if (f?.anchorDirty && f.store.notes.length) {
         f.anchorDirty = false
         f.store.changed()
