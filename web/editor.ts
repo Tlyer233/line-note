@@ -26,6 +26,7 @@ import { jsonLanguage } from '@codemirror/lang-json'
 import { cppLanguage } from '@codemirror/lang-cpp'
 import MarkdownIt from 'markdown-it'
 import { mathPlugin } from './math'
+import { lineBreaks } from './breaks'
 import { liveMath } from './live-math'
 import { fitEditorWidth } from './viewport'
 import hljs from 'highlight.js/lib/core'
@@ -370,7 +371,7 @@ const languages: Record<string, typeof pythonLanguage> = {
   cpp: cppLanguage,
   c: cppLanguage,
 }
-function edit(client?: { x: number; y: number; line?: number; tex?: string }) {
+function edit(client?: { x: number; y: number; line?: number; column?: number; tex?: string }) {
   if (editor) {
     editor.focus()
     return
@@ -420,7 +421,8 @@ function edit(client?: { x: number; y: number; line?: number; tex?: string }) {
   if (client?.line !== undefined) {
     const parts = init.text.split('\n')
     sourcePos = parts.slice(0, client.line).reduce((n, s) => n + s.length + 1, 0)
-    if (client.tex) {
+    if (client.column !== undefined) sourcePos += client.column
+    else if (client.tex) {
       const found = init.text.indexOf(client.tex, sourcePos)
       if (found >= 0) sourcePos = found
     }
@@ -451,7 +453,8 @@ function edit(client?: { x: number; y: number; line?: number; tex?: string }) {
     const pos = editor.posAtCoords(client, false)
     const row = sourcePos === undefined ? undefined : editor.state.doc.lineAt(sourcePos)
     const anchor =
-      sourcePos !== undefined && (client.tex || row?.number !== editor.state.doc.lineAt(pos).number)
+      sourcePos !== undefined &&
+      (client.tex || client.column !== undefined || row?.number !== editor.state.doc.lineAt(pos).number)
         ? sourcePos
         : pos
     editor.dispatch({ selection: { anchor }, scrollIntoView: true })
@@ -472,7 +475,7 @@ function markdownParser() {
         : ''
     },
   })
-  md.use(mathPlugin)
+  md.use(mathPlugin).use(lineBreaks)
   md.core.ruler.after('inline', 'note_source_rows', (state) => {
     for (const t of state.tokens)
       if (t.map && (t.nesting === 1 || t.type === 'fence' || t.type === 'code_block')) {
@@ -480,7 +483,6 @@ function markdownParser() {
       }
   })
   md.disable(['image'])
-  md.renderer.rules.softbreak = md.renderer.rules.hardbreak = () => '<br>'
   md.renderer.rules.link_open = () => '<span class="link">'
   md.renderer.rules.link_close = () => '</span>'
   return md
@@ -518,15 +520,30 @@ function read() {
     const el = e.target instanceof Element ? e.target : undefined
     const block = el?.closest<HTMLElement>('[data-row]')
     const tex = el?.closest('.katex')?.querySelector('annotation')?.textContent ?? undefined
-    let line: number | undefined
+    let line: number | undefined, column: number | undefined
     if (block) {
       line = Number(block.dataset.row)
-      if (block.matches('p, code, pre') && !tex) {
+      if (block.matches('p, li') && !tex) {
+        for (const br of block.querySelectorAll('br[data-source-break]')) {
+          if (br.getBoundingClientRect().bottom <= e.clientY) line++
+        }
+      } else if (block.matches('code, pre') && !tex) {
         const h = parseFloat(getComputedStyle(block).lineHeight) || init.lineHeight
         line += Math.max(0, Math.floor((e.clientY - block.getBoundingClientRect().top) / h))
       }
+      // Several visual lines may map to one source row. Prefer the exact
+      // clicked text if it is unambiguous within that Markdown row.
+      if (!tex && block.querySelector('br:not([data-source-break])')) {
+        const caret = document.caretPositionFromPoint?.(e.clientX, e.clientY)
+        if (caret?.offsetNode instanceof Text && block.contains(caret.offsetNode)) {
+          const text = caret.offsetNode.data
+          const raw = init.text.split('\n')[line] ?? ''
+          const start = raw.indexOf(text)
+          if (text.trim() && start >= 0 && start === raw.lastIndexOf(text)) column = start + caret.offset
+        }
+      }
     }
-    edit({ x: e.clientX, y: e.clientY, line, tex })
+    edit({ x: e.clientX, y: e.clientY, line, column, tex })
   })
   preview.onkeydown = (e) => {
     if (e.key === 'Enter') edit()

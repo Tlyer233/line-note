@@ -344,6 +344,9 @@ button:focus-visible,
 #preview table {
   border-collapse: collapse;
 }
+#preview tr:has(br) > :is(td, th) {
+  vertical-align: top;
+}
 #preview td,
 #preview th {
   border: 1px solid var(--border);
