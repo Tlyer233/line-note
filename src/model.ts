@@ -14,6 +14,7 @@ export type Note = Span & {
   anchor: string
   context?: string
   detached?: boolean
+  fallbackLine?: number
 }
 export type Source = { readonly lineCount: number; lineAt(n: number): { text: string } }
 type Change = {
@@ -46,6 +47,7 @@ export function parse(raw: string): Note[] {
       (n.anchor !== undefined && typeof n.anchor !== 'string') ||
       (n.context !== undefined && typeof n.context !== 'string') ||
       (n.id !== undefined && typeof n.id !== 'string') ||
+      (n.fallbackLine !== undefined && (!Number.isSafeInteger(n.fallbackLine) || n.fallbackLine < 1)) ||
       (n.detached !== undefined && typeof n.detached !== 'boolean')
     )
       throw Error('笔记内容或源文件路径无效')
@@ -118,6 +120,7 @@ export function bind(n: Note, d: Source, line: number, startLine = line) {
   }
   columns.set(n, { start: firstColumn(d, startLine), end: firstColumn(d, line) })
   delete n.detached
+  delete n.fallbackLine
   return n
 }
 export function make(file: string, d: Source, line: number, startLine = line): Note {
@@ -153,6 +156,26 @@ function project(edge: Edge, changes: readonly Change[]) {
   return { line: row + 1, column: col }
 }
 
+// When an edit deletes the marked line, keep an approximate row at the
+// deletion site. In a whole-file rewrite keep the previous line number.
+// Never use this estimate as evidence that the original text has returned.
+function estimate(n: Note, edits: readonly Change[] | undefined, count: number) {
+  let row = (n.fallbackLine ?? n.line) - 1
+  if (!edits || count === 1) return row + 1
+  for (const {
+    range: { start, end },
+    text,
+  } of edits) {
+    if (row < start.line) continue
+    const added = text.split(/\r\n|\r|\n/).length - 1
+    if (start.line === 0 && added === count - 1 && edits.length === 1) continue
+    if (row > end.line || (row === end.line && end.character === 0))
+      row += added - (end.line - start.line)
+    else if (end.line > start.line) row = Math.min(row, start.line + added)
+  }
+  return row + 1
+}
+
 function locate(d: Source, edge: Edge, matches: number[]) {
   if (matches.length === 1 && edge.anchor) return matches[0]
   if (!edge.context) return
@@ -185,6 +208,7 @@ export function track(notes: Note[], d: Source, changes?: readonly Change[]) {
   const found = new Map<Edge, { line: number; column: number }>()
   const candidates = new Map<string, number[]>()
   const markdown = new Set<Edge>()
+  const unresolved = new Map<Note, number>()
   const inferred = new Set<Edge>()
   function resolve(e: Edge, note: Note) {
     const detached = note.detached
@@ -195,8 +219,12 @@ export function track(notes: Note[], d: Source, changes?: readonly Change[]) {
       edits &&
       result &&
       e.anchor &&
-      markdownFile(note) &&
-      edits.some((c) => c.range.start.line === e.line - 1 && c.range.end.line > c.range.start.line) &&
+      edits.some(
+        ({ range: { start, end } }) =>
+          start.line === e.line - 1 &&
+          (end.line > start.line ||
+            (start.character <= e.column && end.character >= e.column + e.anchor!.length)),
+      ) &&
       text(d, result.line) !== e.anchor
     if (
       result &&
@@ -227,8 +255,10 @@ export function track(notes: Note[], d: Source, changes?: readonly Change[]) {
           (markdownFile(n) &&
             (c.range.start.line !== c.range.end.line || c.text.length > 1 || c.text.includes('\n'))),
       )
-    )
+    ) {
+      unresolved.set(n, estimate(n, edits, d.lineCount))
       return
+    }
     const col = columns.get(n)
     const end = resolve({ line: n.line, column: col?.end ?? 0, anchor: n.anchor, context: n.context }, n)
     const start =
@@ -251,10 +281,11 @@ export function track(notes: Note[], d: Source, changes?: readonly Change[]) {
     for (const edge of pending) {
       const matches = candidates.get(edge.anchor!)!
       let line = locate(d, edge, matches)
-      if (markdown.has(edge) && (!line || heading(edge.anchor!))) {
+      if (!line || (markdown.has(edge) && heading(edge.anchor!))) {
         recover ??= recoveryIndex(
           Array.from({ length: d.lineCount }, (_, i) => d.lineAt(i).text),
           signature,
+          markdown.has(edge),
         )
         const inferredLine = recover(edge.anchor!, edge.context)
         if (!line && inferredLine) inferred.add(edge)
@@ -274,10 +305,8 @@ export function track(notes: Note[], d: Source, changes?: readonly Change[]) {
       start = found.get(pair.start),
       end = found.get(pair.end)
     if (!start || !end || start.line > end.line || used.has(end.line)) {
-      if (!n.detached) {
-        n.detached = true
-        changed = true
-      }
+      // When only the first endpoint disappears we can still show the surviving end.
+      unresolved.set(n, !start && end ? end.line : estimate(n, edits, d.lineCount))
       continue
     }
     used.add(end.line)
@@ -298,6 +327,13 @@ export function track(notes: Note[], d: Source, changes?: readonly Change[]) {
     const col = (e: { line: number; column: number }) =>
       edits ? Math.min(d.lineAt(e.line - 1).text.length, e.column) : firstColumn(d, e.line)
     columns.set(n, { start: col(start), end: col(end) })
+  }
+  for (const [n, row] of unresolved) {
+    const hint = row === n.line ? undefined : row
+    if (!n.detached || hint !== n.fallbackLine) changed = true
+    n.detached = true
+    if (hint === undefined) delete n.fallbackLine
+    else n.fallbackLine = hint
   }
   return changed
 }

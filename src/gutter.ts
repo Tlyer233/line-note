@@ -1,6 +1,7 @@
 import * as v from 'vscode'
 import type { Note } from './model'
-import { colors, noteType, noteTypes, type NoteType } from './presentation'
+import { placements } from './placement'
+import { colors, noteType, type NoteType } from './presentation'
 
 // VS Code doesn't expose per-thread colors. Paint a non-interactive decoration
 // over the original hit target. The containing block is Monaco's clipped .margin,
@@ -8,14 +9,18 @@ import { colors, noteType, noteTypes, type NoteType } from './presentation'
 // Only this decoration's CSS is affected. No theme, workbench or file contents
 // are interpolated here. If the renderer stops accepting placement declarations,
 // the SVG remains an ordinary colored gutter icon.
-function bubble(type: NoteType, right: number) {
+function bubble(type: NoteType, right: number, uncertain: boolean) {
   const color = colors[type]
   const svg =
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">' +
     '<rect width="16" height="16" rx="3" fill="' +
     color +
     '"/>' +
-    '<path d="M4 3.7h8q1 0 1 1v5q0 1-1 1H8l-3.5 2.7v-2.7H4q-1 0-1-1v-5q0-1 1-1Z" fill="none" stroke="#272530" stroke-width="1.2" stroke-linejoin="round"/></svg>'
+    '<path d="M4 3h8q1.5 0 1.5 1.5v5q0 1.5-1.5 1.5H8l-3.5 2.7V11H4q-1.5 0-1.5-1.5v-5Q2.5 3 4 3Z" fill="none" stroke="#272530" stroke-width="1.2" stroke-linejoin="round"/>' +
+    (uncertain
+      ? '<path d="M6.5 5.7c0-1.9 3-1.9 3-.2C9.5 6.8 8 6.5 8 8M8 9.5v.05" stroke="#272530" stroke-width="1.3" stroke-linecap="round" fill="none"/>'
+      : '') +
+    '</svg>'
   return v.window.createTextEditorDecorationType({
     gutterIconPath: v.Uri.parse('data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64')),
     gutterIconSize: [
@@ -42,16 +47,17 @@ export class Gutter implements v.Disposable {
   paint(doc: v.TextDocument, notes: Note[]) {
     const config = v.workspace.getConfiguration('editor', doc)
     const fold = config.get('folding', true) && config.get<string>('showFoldingControls') !== 'never'
-    const rows = new Map<NoteType, v.Range[]>()
+    const rows = new Map<string, { type: NoteType; uncertain: boolean; ranges: v.Range[] }>()
     if (
       config.get('glyphMargin', true) &&
       v.workspace.getConfiguration('comments').get('visible', true)
     ) {
-      for (const n of notes) {
-        if (n.detached || n.line > doc.lineCount) continue
-        const type = noteType(n.type)
-        if (!rows.has(type)) rows.set(type, [])
-        rows.get(type)!.push(new v.Range(n.line - 1, 0, n.line - 1, 0))
+      for (const [line, group] of placements(notes, doc.lineCount)) {
+        const type = noteType(group[0].type)
+        const uncertain = !!group[0].detached || group.length > 1
+        const key = type + (uncertain ? '?' : '')
+        if (!rows.has(key)) rows.set(key, { type, uncertain, ranges: [] })
+        rows.get(key)!.ranges.push(new v.Range(line - 1, 0, line - 1, 0))
       }
     }
     for (const ed of v.window.visibleTextEditors) {
@@ -63,13 +69,11 @@ export class Gutter implements v.Disposable {
       const right = lane - 2 - 19 // inset + native glyph including its padding
       const previous = this.drawn.get(ed)
       const current = new Set<v.TextEditorDecorationType>()
-      for (const type of noteTypes) {
-        const ranges = rows.get(type)
-        if (!ranges) continue
-        const key = type + '-' + right
+      for (const [name, { type, uncertain, ranges }] of rows) {
+        const key = name + '-' + right
         let style = this.styles.get(key)
         if (!style) {
-          style = bubble(type, right)
+          style = bubble(type, right, uncertain)
           this.styles.set(key, style)
         }
         ed.setDecorations(style, ranges)

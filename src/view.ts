@@ -11,6 +11,7 @@ export type Initial = {
   existing: boolean
   line: number
   startLine?: number
+  originalLocation?: string
   edit: boolean
   lineHeight: number
   selection?: number

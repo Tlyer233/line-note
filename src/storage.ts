@@ -117,6 +117,7 @@ export class Store {
         next.type !== note.type ||
         next.line !== note.line ||
         next.startLine !== note.startLine ||
+        next.fallbackLine !== note.fallbackLine ||
         next.detached !== note.detached
       )
         changed.add(note.id)

@@ -23,35 +23,38 @@ function grams(s: string) {
   return set
 }
 
-export function recoveryIndex(lines: string[], fingerprint: (line: string) => string) {
+function part(s: string, markdown: boolean) {
+  if (!markdown) return { kind: 'code', raw: s, value: s.replace(/\s+/g, ' ') }
+  const opener = s.match(/^(?:`{3,}|~{3,})(.*)$/)
+  const title = heading(s)
+  const raw = opener ? opener[1].trim() : (title ?? s)
+  return { kind: opener ? 'fence' : title ? 'heading' : 'text', raw, value: plain(raw) }
+}
+
+export function recoveryIndex(lines: string[], fingerprint: (line: string) => string, markdown = true) {
   const positions = new Map<string, number>()
-  const candidates: { line: number; title: boolean; value: string; raw: string }[] = []
+  const candidates: (ReturnType<typeof part> & { line: number })[] = []
   let fence = ''
   for (const [i, source] of lines.entries()) {
     const raw = source.trim()
     if (!raw) continue
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(source)
+    // Code inside a Markdown fence can locate the opening caption, but
+    // must not itself match ordinary paragraphs or headings.
+    const key = fingerprint(raw)
+    positions.set(key, positions.has(key) ? 0 : i + 1)
+    const marker = markdown ? /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(source) : null
     if (fence) {
       if (marker?.[1].startsWith(fence) && !marker[2].trim()) fence = ''
       continue
     }
-    if (marker) {
-      fence = marker[1]
-      continue
-    }
-    if (/^(?: {4}|\t)/.test(source)) continue
-    const key = fingerprint(raw)
-    // Repeated context (e.g. table separators) cannot prove an offset.
-    positions.set(key, positions.has(key) ? 0 : i + 1)
-    const title = heading(raw)
-    candidates.push({ line: i + 1, title: !!title, raw: title ?? raw, value: plain(title ?? raw) })
+    if (marker) fence = marker[1]
+    if (markdown && /^(?: {4}|\t)/.test(source)) continue
+    candidates.push({ line: i + 1, ...part(raw, markdown) })
   }
   return (anchor: string, context?: string): number | undefined => {
-    const title = heading(anchor)
-    const original = title ?? anchor
-    if (!original || /^(`{3,}|~{3,})/.test(anchor) || !/[\p{L}\p{N}]/u.test(original)) return
-    const value = plain(original)
-    if (!value) return
+    const { kind, raw: original, value } = part(anchor, markdown)
+    if (!value || !/[\p{L}\p{N}]/u.test(original)) return
+    const stem = kind === 'fence' ? value.replace(/\([^()]*\)$/, '') : ''
     const votes = new Map<number, { before: number; after: number }>()
     const keys = context?.split('.') ?? []
     for (const [i, offset] of offsets.entries()) {
@@ -68,12 +71,13 @@ export function recoveryIndex(lines: string[], fingerprint: (line: string) => st
       second = 0,
       row = 0
     for (const candidate of candidates) {
-      if (candidate.title !== !!title || !candidate.value) continue
+      if (candidate.kind !== kind || !candidate.value) continue
       const evidence = votes.get(candidate.line)
       const around = evidence && evidence.before > 0 && evidence.after > 0
       let score = 0
       if (candidate.raw === original) score = 1
-      else if (candidate.value === value && (value.length >= 4 || title)) score = 0.98
+      else if (candidate.value === value && (value.length >= 4 || kind === 'heading')) score = 0.98
+      else if (stem.length >= 8 && candidate.value.replace(/\([^()]*\)$/, '') === stem) score = 0.94
       else if (
         sourceGrams &&
         candidate.value.length >= value.length * 0.55 &&
@@ -90,7 +94,9 @@ export function recoveryIndex(lines: string[], fingerprint: (line: string) => st
       if (
         around &&
         (evidence.before + evidence.after >= 3 ||
-          (positions.get(keys[0]) === candidate.line - 1 &&
+          (markdown &&
+            kind !== 'fence' &&
+            positions.get(keys[0]) === candidate.line - 1 &&
             positions.get(keys[1]) === candidate.line + 1))
       ) {
         score = Math.max(score, 0.74)

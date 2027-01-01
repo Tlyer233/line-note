@@ -4,6 +4,7 @@ import { label, parseLines, selected, type Span } from './lines'
 import { Store } from './storage'
 import { render, panelHeight, type ScrollPosition } from './view'
 import { Gutter } from './gutter'
+import { placements, visibleSpan } from './placement'
 import { minPanelHeight, noteType, nextType } from './presentation'
 
 const { workspace: ws, window: win, commands } = v
@@ -85,10 +86,10 @@ function updateContext() {
     enabled && [...files.values()].some((file) => detached(file).length > 0),
   )
   if (!count) return recovery.hide()
-  recovery.text = '$(comment-discussion) 待定位 ' + count
+  recovery.text = '$(comment-discussion) 待确认 ' + count
   recovery.show()
 }
-function at(f: FileState, line: number) {
+function confirmedAt(f: FileState, line: number) {
   return allNotes(f).find((n) => !n.detached && n.line === line)
 }
 function allNotes(f: FileState) {
@@ -96,6 +97,32 @@ function allNotes(f: FileState) {
   const all = [...f.store.notes]
   if (current && !all.includes(current.note)) all.push(current.note)
   return all
+}
+function display(f: FileState, n: Note) {
+  let line = n.line
+  if (n.detached) {
+    for (const [row, group] of placements(allNotes(f), f.doc.lineCount)) {
+      if (group.includes(n)) {
+        line = row
+        break
+      }
+    }
+  }
+  return {
+    ...visibleSpan(n, Math.min(line, f.doc.lineCount)),
+    originalLocation: n.detached ? label(n) : undefined,
+  }
+}
+
+function syncLocation(f: FileState) {
+  const b = f.box
+  if (!b) return
+  const location = display(f, b.note)
+  if (location.line !== b.view.line + 1) present(f, b.note, b.view.editor, b.edit, undefined, b)
+  else {
+    markRange(b)
+    post(b, { type: 'line', ...location })
+  }
 }
 let refreshTimer: NodeJS.Timeout | undefined
 // Native comment ranges and glyphs are cached independently, and a remote
@@ -111,13 +138,21 @@ function markers(f: FileState) {
   if (!controller || !enabled || f.doc.isClosed) return
   const active = new Set<string>()
   const hints: v.DecorationOptions[] = []
-  for (const n of f.store.notes) {
-    if (n.detached || n.line > f.doc.lineCount) continue
+  for (const [line, group] of placements(f.store.notes, f.doc.lineCount)) {
+    const n = group[0]
     active.add(n.id)
-    const row = n.line - 1,
-      range = new v.Range((n.startLine ?? n.line) - 1, 0, row, 0)
-    if (n.startLine) {
-      hints.push({ range: f.doc.lineAt(row).range, hoverMessage: 'Line Note · ' + label(n) })
+    const row = line - 1
+    const range = new v.Range((!n.detached && n.startLine ? n.startLine : line) - 1, 0, row, 0)
+    const title =
+      group.length > 1
+        ? group.length + ' 条笔记，点击选择'
+        : n.detached
+          ? '临时位置，原 ' + label(n) + ' · 点击笔记行号确认'
+          : n.startLine
+            ? label(n)
+            : ' '
+    if (title.trim()) {
+      hints.push({ range: f.doc.lineAt(row).range, hoverMessage: 'Line Note · ' + title })
     }
     let t = f.markers.get(n.id)
     const text = n.description.trim().split('\n', 1)[0].slice(0, 90) || '笔记'
@@ -131,7 +166,6 @@ function markers(f: FileState) {
       invalidateRanges()
     }
     if (!t.range?.isEqual(range)) t.range = range
-    const title = n.startLine ? label(n) : ' '
     if (t.label !== title) t.label = title
     if (t.comments[0]?.body !== text)
       t.comments = [{ author: { name: 'Line Note' }, body: text, mode: v.CommentMode.Preview }]
@@ -189,16 +223,16 @@ async function ensure(doc: v.TextDocument) {
       // A disk change can move, replace or remove a visible note. Its webview
       // must not post the old text back into the newly merged model on blur.
       const b = f.box
-      if (b && (changed.has(b.note.id) || b.note.detached || b.view.line !== b.note.line - 1)) {
-        if (!f.store.notes.includes(b.note) || b.note.detached) close(b)
+      if (b && changed.has(b.note.id)) {
+        if (!f.store.notes.includes(b.note)) close(b)
         else {
           b.original = b.draft = b.note.description
           present(f, b.note, b.view.editor, b.edit, undefined, b)
         }
-      }
+      } else syncLocation(f)
       if (f.paused && changed.has(f.paused.note.id)) {
         const n = f.paused.note
-        if (n.detached || !f.store.notes.includes(n)) f.paused = undefined
+        if (!f.store.notes.includes(n)) f.paused = undefined
         else f.paused.original = f.paused.draft = n.description
       }
       markers(f)
@@ -305,8 +339,8 @@ function lineHeightOf(editor: v.TextEditor) {
     font = conf.get<number>('fontSize') || 14
   return h >= 8 ? h : Math.round(font * (h > 0 ? h : process.platform === 'darwin' ? 1.5 : 1.35))
 }
-function inset(editor: v.TextEditor, n: Note, rows: number) {
-  return win.createWebviewTextEditorInset(editor, n.line - 1, rows, {
+function inset(editor: v.TextEditor, line: number, rows: number) {
+  return win.createWebviewTextEditorInset(editor, line - 1, rows, {
     enableScripts: true,
     enableCommandUris: false,
     enableForms: false,
@@ -338,7 +372,7 @@ function cancelResize(b: Box) {
 function grow(b: Box, rows: number, snapshot: unknown) {
   if (b.pending || !Number.isInteger(rows) || rows <= b.view.height || b.view.height >= 14) return
   const old = b.view
-  const next = inset(old.editor, b.note, Math.min(14, rows))
+  const next = inset(old.editor, old.line + 1, Math.min(14, rows))
   b.pending = next
   const timer = setTimeout(() => {
     if (b.pending === next) cancelResize(b)
@@ -367,8 +401,7 @@ function grow(b: Box, rows: number, snapshot: unknown) {
     noteType: noteType(b.note.type),
     expanded: outlineExpanded(),
     existing: !!b.original,
-    startLine: b.note.startLine,
-    line: b.note.line,
+    ...display(b.data, b.note),
     edit: true,
     lineHeight: b.lineHeight,
     selection: b.selection,
@@ -385,7 +418,7 @@ function present(
   previous?: Box,
   height?: number,
 ) {
-  if (editor.document !== f.doc || n.detached || n.line > f.doc.lineCount) {
+  if (editor.document !== f.doc || f.doc.isClosed || !win.visibleTextEditors.includes(editor)) {
     native?.thread.dispose()
     return
   }
@@ -397,7 +430,8 @@ function present(
   const state = previous ?? paused
   const draft = state?.draft ?? n.description
   const rows = height ?? panelHeight(draft, lineHeight)
-  const view = inset(editor, n, rows)
+  const location = display(f, n)
+  const view = inset(editor, location.line, rows)
   const b: Box = {
     data: f,
     note: n,
@@ -429,8 +463,7 @@ function present(
     noteType: noteType(n.type),
     expanded: outlineExpanded(),
     existing: !!b.original,
-    startLine: b.note.startLine,
-    line: n.line,
+    ...location,
     edit,
     lineHeight,
     selection: b.selection,
@@ -523,7 +556,7 @@ function receive(b: Box, m: any) {
       if (typeof m.value !== 'string') throw Error('需要行号或范围')
       const location = parseLines(m.value)
       if (typeof m.text === 'string') change(b, m.text)
-      if (location.line === n.line && location.startLine === n.startLine) {
+      if (!n.detached && location.line === n.line && location.startLine === n.startLine) {
         post(b, { type: 'line', line: n.line, startLine: n.startLine })
         break
       }
@@ -533,6 +566,7 @@ function receive(b: Box, m: any) {
         void f.store.flush()
       }
       markers(f)
+      updateContext()
       const r = new v.Range(n.line - 1, 0, n.line - 1, 0)
       view.editor.revealRange(r, v.TextEditorRevealType.InCenterIfOutsideViewport)
       present(f, n, view.editor, b.edit, undefined, b)
@@ -542,9 +576,10 @@ function receive(b: Box, m: any) {
       if (f.store.notes.includes(n)) {
         f.store.notes = f.store.notes.filter((x) => x !== n)
         f.store.changed()
-        markers(f)
       }
       close(b)
+      markers(f)
+      updateContext()
       break
     case 'measure':
       if (
@@ -563,11 +598,34 @@ function receive(b: Box, m: any) {
   }
 }
 
-function toggleLine(f: FileState, editor: v.TextEditor, location: Span, native?: Native) {
+function toggleLine(f: FileState, editor: v.TextEditor, location: Span, native?: Native, picked?: Note) {
   const { line, startLine } = location
   const current = f.box
-  let n = at(f, line)
-  if (n && startLine !== undefined && n.startLine !== startLine) {
+  const group = placements(allNotes(f), f.doc.lineCount).get(line) ?? []
+  if (picked && !group.includes(picked)) return
+  if (!picked && group.length > 1) {
+    native?.thread.dispose()
+    void win
+      .showQuickPick(
+        group.map((n) => ({
+          label:
+            (n.detached ? '? 原 ' : '') +
+            label(n) +
+            '  ' +
+            (n.description.trim().split('\n')[0] || '笔记'),
+          detail: n.anchor,
+          n,
+        })),
+        { title: '第 ' + line + ' 行 · 选择笔记', matchOnDetail: true },
+      )
+      .then((item) => {
+        if (item && enabled && !f.doc.isClosed && files.get(key(f.doc)) === f)
+          toggleLine(f, editor, { line }, undefined, item.n)
+      })
+    return
+  }
+  let n: Note | undefined = picked ?? group[0]
+  if (n && startLine !== undefined && display(f, n).startLine !== startLine) {
     native?.thread.dispose()
     void win.showInformationMessage('第 ' + line + ' 行已有笔记，请更换结束行或点击原气泡修改范围。')
     return
@@ -579,7 +637,7 @@ function toggleLine(f: FileState, editor: v.TextEditor, location: Span, native?:
       native?.thread.dispose()
       return
     }
-    n = at(f, line)
+    if (n && !f.store.notes.includes(n)) n = undefined
   }
   present(f, n ?? make(f.store.file, f.doc, line, startLine), editor, !n, native)
 }
@@ -661,7 +719,7 @@ function handleThread() {
           }
           released()
         })
-      if (note && !note.detached) toggleLine(f, editor, note)
+      if (note) toggleLine(f, editor, { line: display(f, note).line })
     } else {
       keepPosition(editor, t.range.end.line)
       const input = win.activeTextEditor?.document
@@ -682,40 +740,32 @@ function onText(e: v.TextDocumentChangeEvent) {
   const count = detached(f).length
   // Monaco can move the native glyph to the start of a replacement even if
   // the recovered anchor ends up on its original line. Recreate affected glyphs.
+  const structural = e.contentChanges.filter(
+    ({ range, text }) => range.start.line !== range.end.line || /[\r\n]/.test(text),
+  )
   let reset = false
-  for (const n of notes) {
-    if (
-      e.contentChanges.some(
-        ({ range, text }) =>
-          (range.start.line !== range.end.line || /[\r\n]/.test(text)) &&
-          range.start.line <= n.line - 1 &&
-          range.end.line >= n.line - 1,
+  if (structural.length) {
+    for (const [id, thread] of f.markers) {
+      // A temporary marker can be far from its saved anchor.
+      const row = thread.range?.end.line
+      if (
+        row === undefined ||
+        !structural.some(({ range }) => range.start.line <= row && range.end.line >= row)
       )
-    ) {
-      const thread = f.markers.get(n.id)
-      if (thread) {
-        f.markers.delete(n.id)
-        thread.dispose()
-        reset = true
-      }
+        continue
+      f.markers.delete(id)
+      thread.dispose()
+      reset = true
     }
   }
   const changed = track(notes, f.doc, e.contentChanges)
-  if (!changed && !reset) return
+  if (!changed && !reset && !(count && structural.length)) return
   if (changed && f.store.notes.length) {
     f.anchorDirty = f.doc.isDirty
     if (!f.anchorDirty) f.store.changed()
   }
   markers(f)
-  const b = f.box
-  if (b) {
-    if (b.note.detached) close(b)
-    else if (b.note.line !== b.view.line + 1) present(f, b.note, b.view.editor, b.edit, undefined, b)
-    else {
-      markRange(b)
-      post(b, { type: 'line', line: b.note.line, startLine: b.note.startLine })
-    }
-  }
+  syncLocation(f)
   if (count !== detached(f).length) updateContext()
 }
 function refresh() {
@@ -728,8 +778,7 @@ function refresh() {
       .then((f) => {
         if (!enabled || !f?.paused || f.box || !win.visibleTextEditors.includes(ed)) return
         const { note, edit } = f.paused
-        if (note.detached) f.paused = undefined
-        else present(f, note, ed, edit)
+        present(f, note, ed, edit)
       })
       .catch(report)
   }
@@ -811,7 +860,7 @@ async function run(arg?: LineArg, recover = false) {
       : selection
   const line = location.line
   if (recover) {
-    if (arg?.lineNumber && at(f, line)) throw Error('该行已有笔记')
+    if (arg?.lineNumber && confirmedAt(f, line)) throw Error('该行已有笔记')
     const notes = detached(f)
     if (!notes.length) {
       void win.showInformationMessage('当前文件没有未定位的笔记。')
@@ -838,7 +887,7 @@ async function run(arg?: LineArg, recover = false) {
           try {
             const target = parseLines(value)
             if (target.line > f.doc.lineCount) return '行号超出当前文件范围'
-            if (at(f, target.line)) return '结束行已有笔记'
+            if (confirmedAt(f, target.line)) return '结束行已有笔记'
           } catch (e) {
             return (e as Error).message
           }
@@ -859,6 +908,10 @@ async function run(arg?: LineArg, recover = false) {
     markers(f)
     updateContext()
     void f.store.flush()
+    if (f.box?.note === result.n) {
+      syncLocation(f)
+      return
+    }
     ed.revealRange(
       f.doc.lineAt(location.line - 1).range,
       v.TextEditorRevealType.InCenterIfOutsideViewport,
@@ -870,9 +923,9 @@ export function activate(context: v.ExtensionContext) {
   ctx = context
   closed = false
   recovery = win.createStatusBarItem('lineNote.relocate', v.StatusBarAlignment.Right, 80)
-  recovery.name = 'Line Note · 待定位'
+  recovery.name = 'Line Note · 待确认'
   recovery.command = 'lineNote.relocate'
-  recovery.tooltip = '原文已更改，笔记已保留。点击选择笔记并指定新行号。'
+  recovery.tooltip = '带问号的笔记仍可打开。点击选择笔记并指定新行号。'
   ctx.subscriptions.push(recovery)
   highlight = win.createTextEditorDecorationType({
     isWholeLine: true,
@@ -929,6 +982,7 @@ export function activate(context: v.ExtensionContext) {
       if (f && f.doc === doc && detached(f).length && track(f.store.notes, doc)) {
         f.anchorDirty = true
         markers(f)
+        syncLocation(f)
         updateContext()
       }
       if (f?.anchorDirty && f.store.notes.length) {

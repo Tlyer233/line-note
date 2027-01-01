@@ -12,12 +12,13 @@ function parts(note: Note) {
     startAnchor,
     startContext,
     detached,
+    fallbackLine,
     description,
     type,
     ...meta
   } = note
   return {
-    position: { line, anchor, context, startLine, startAnchor, startContext, detached },
+    position: { line, anchor, context, startLine, startAnchor, startContext, detached, fallbackLine },
     description,
     type,
     meta,

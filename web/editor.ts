@@ -126,7 +126,10 @@ $('card').addEventListener(
 )
 const value = () => editor?.state.doc.toString() ?? init.text
 const updateLine = () => {
-  line.textContent = label(init)
+  line.textContent = label(init) + (init.originalLocation ? '?' : '')
+  line.title = init.originalLocation
+    ? '临时位置，原 ' + init.originalLocation + '。点击行号并按 Enter 确认，或输入其他行号。'
+    : '修改行号或范围，例如 18 或 48-62'
   target.hidden = true
   line.hidden = false
 }
@@ -580,6 +583,7 @@ window.addEventListener('message', ({ data: m }) => {
   if (m.type === 'restore' && editor && !value().trim())
     editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: m.text } })
   if (m.type === 'line') {
+    init.originalLocation = m.originalLocation
     init.startLine = m.startLine
     init.line = m.line
     updateLine()
